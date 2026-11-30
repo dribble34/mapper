@@ -1,0 +1,12 @@
+# build output
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+build/
+
+# runtime output
+memwatch.log
+dumps/
+dlls.txt
