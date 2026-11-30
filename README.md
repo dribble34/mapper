@@ -52,7 +52,8 @@ Interactive keys:
 | `q` / Enter | quit |
 
 Output goes to the console and to `memwatch.log`. Dumps go to `.\dumps\` and are named
-`<tag>_<base>_<size>_<hhmmss>_<ms>.bin`.
+`<tag>_<base>_<size>_<hhmmss>_<ms>.bin`. Captured PE headers go to `.\dumps\headers\`. See
+[Header journal](#header-journal).
 
 ### CS2-specific bits
 
@@ -76,6 +77,7 @@ Three layers that cover for each other's blind spots:
    event layer ─ ntdll stub hooks + LdrDllNotification ──▶ lock-free ring ──┐
    scan layer  ─ VAD walk + PEB walk + thread/stack scan every tick ───────┼─▶ monitor thread ─▶ log / dumps
    dump layer  ─ on demand, on score, or right before free/unmap ──────────┘
+   hdr journal ─ 1 ms watcher + hook/scan captures ─▶ dumps\headers\*.bin + index.csv
 ```
 
 ### Startup sequence (`main`)
@@ -288,13 +290,85 @@ Also, every tick, it logs private-bytes jumps of 16 MB or more.
   parsers then load the dump directly, with no rebasing or unmapping step.
 - Dumps are capped at 1 GB.
 
+### Header journal
+
+A manual mapper usually wipes the PE header right after mapping, often from inside the image's own
+`DllMain`. Once it's gone, rebuilding a dump means guessing ImageBase, SizeOfImage, the section
+table and the data directories. The journal gets the header **before** that happens and writes it to
+disk immediately, so it survives the wipe, the free, and the process.
+
+**Capture points.** Every one of these goes into the header cache. The hook-side ones are alloc-free
+and use `PeSane`, not `ParsePe` and its `std::vector`.
+
+| source tag | when |
+|---|---|
+| `thread-hook` | `NtCreateThreadEx` with a start outside any known module, captured **before** the syscall, because once the thread runs, the entry point can wipe the header |
+| `origin` | any hooked syscall or DLL load whose origin is unbacked or unlisted memory. That is usually the mapped image's `DllMain` / CRT init, or the mapper stub, and the wipe tends to come next. A manual-mapped image loading its own imports triggers this |
+| `protect-hook` | **any** protection change on tracked non-image memory, including non-exec ones. Mappers set per-section protections after laying out the image, and the header page is often made writable just before it's zeroed |
+| `alloc-hook` / `mapview-hook` | exec allocation / exec data view (rarely has a header yet; the watcher picks it up) |
+| `watcher` | the **header-watch thread** polls the first page of every tracked exec allocation every 1 ms (high-resolution waitable timer, Win10 1803+; ~15 ms without it) |
+| `scan` | PE header at the base of an unbacked exec allocation on a scan tick |
+| `embedded` | PE header on a **page boundary inside** an exec allocation (image placed after a stub), checked during the scan tick's content pass. Also scored (+40), logged as `[PE HDR]` and queued as an `embedded_pe` dump |
+| `unlisted-image` | `SEC_IMAGE` view in no loader list |
+
+Headers of normal `LoadLibrary` loads (`dll-notify`) are cached for wipe detection but not
+journaled, since the file on disk already has them.
+
+**Revisions.** The watcher keeps polling a header after capturing it. Every distinct version gets
+journaled as its own revision (`r1`, `r2`, …, up to 8 per base). This covers a header caught halfway
+through a `memcpy`, and mappers that patch fields before wiping. The copy used to **restore dumps**
+stays the first one unless that copy fails a strict parse and the newer one passes (caught
+mid-write). A mapper zeroing `SizeOfImage` doesn't get to corrupt the restore copy.
+When the header disappears, the watcher logs `[HDR] PE header at … wiped/overwritten`.
+
+**Output** in `dumps\headers\`:
+
+- `hdr_<base>_<SizeOfImage>_r<rev>_<hhmmss>_<ms>.bin`: the raw 0x1000 header page, exactly as it
+  was in memory.
+- `index.csv`: one row per captured header revision:
+
+| column | content |
+|---|---|
+| `time`, `source`, `note`, `rev` | when, which capture point, `first capture` / `header changed` / `inferred`, revision |
+| `base`, `region`, `alloc_base`, `vad_span` | where the image actually lives, private/mapped/image/freed, its allocation, and the VAD size |
+| `image_base`, `size_of_image`, `rebase_delta` | ImageBase and SizeOfImage **from the header**, and `base − image_base` |
+| `size_of_headers`, `entry_rva`, `entry_va` | |
+| `machine`, `characteristics`, `dll_characteristics`, `subsystem`, `timestamp`, `file_align`, `section_align` | |
+| `export` … `iat` | data directories as `rva:size` (export, import, reloc, exception, tls, iat) |
+| `sections` | `name@va+vsize/raw:ptr+size/characteristics;…` |
+| `header_file` | path of the saved `.bin` |
+
+**No header at all.** If an unbacked exec allocation reaches `[SUSPECT EXEC]` and no header was
+ever seen at its base or inside it, an `inferred` row is written with `image_base = base` and
+`size_of_image = vad_span`. Those are the values you'd use to rebuild the dump.
+
+**Rebuilding a wiped dump:**
+1. Find the dump's base in `index.csv` and take the `.bin` of the last revision before the wipe
+   (normally `r1`).
+2. Write it over offset 0 of the dump.
+3. Set `ImageBase` to the actual `base`, because the mapper already applied relocations for that address.
+   The dump-time realign (`PointerToRawData = VirtualAddress`) still applies if the dump came from
+   memwatch.
+
+Dumps memwatch writes itself already restore the cached header automatically. The journal is for
+everything else: dumps taken by other tools, regions freed before a dump, or a cache entry that was
+lost.
+
+**Slot lifecycle.** A cached header slot is never modified once published: a new revision goes into
+a new slot. When a region is freed, its slot is marked *released* (`base|1`). It's then invisible
+to `CachedHeader` but is kept until the watcher has journaled it. Only the watcher returns slots to
+empty, so the data behind a published slot is always stable. Every 250 ms a sweep releases slots
+whose memory is gone without a free being seen (direct syscalls, `--nohooks`).
+
 ### Avoiding self-detection
 
 A memory scanner inside the process it scans has to keep its own activity out of the results:
 
 - **Own allocations** (scratch buffer, trampoline page, `OwnBuf`s, the tool's thread stacks) are in
   `g_own` and are skipped by the scanners.
-- **Internal threads** (main after the loads, monitor, keys) are skipped by the thread scan and set
+- **Header journal files** are written with `WriteFile` straight from the header slot, never via a
+  heap buffer.
+- **Internal threads** (main after the loads, monitor, keys, header watcher) are skipped by the thread scan and set
   the internal TLS bit, so the hooks ignore them.
 - **No PE bytes in the heap.** File reads for the disk diff use `OwnBuf` (`VirtualAlloc`), and the
   header copies in the raw scanner live on the monitor stack, which is registered as its own.
@@ -317,6 +391,8 @@ A memory scanner inside the process it scans has to keep its own activity out of
 | `[SUSPECT IMAGE]` | image vs loader list inconsistency |
 | `[SUSPECT PATCH]` | exec section differs from disk |
 | `[RAW PE]` | PE buffer found in non-exec memory |
+| `[PE HDR]` | PE header embedded inside an exec allocation (not at its base) |
+| `[HDR]` | header journaled / inferred / wiped after capture |
 | `[DUMP]` | a dump was written |
 | `[mem]` | big private-bytes jump |
 | `[i]` / `[!]` / `[FATAL]` | info / warning / fatal |
@@ -343,6 +419,14 @@ Worth knowing before trusting a clean run:
   for the exec regions it tracks, but it is heavy work to do inside an allocator path.
 - **Polling granularity.** Something that maps, runs and wipes itself between two ticks is only
   caught by the hooks.
+- **Header capture is still a race.** The watcher only polls allocations that are already
+  *tracked* (seen by a hook or a scan tick), at 1 ms. A header that is written and wiped within
+  that window, with no hooked syscall in between, is missed. Under `--nohooks`, tracking only
+  starts at a scan tick, so short-lived headers are mostly lost. Embedded (non-base) headers are
+  only checked on scan ticks, not polled.
+- **Fully wiped headers aren't reconstructed.** If the DOS header is wiped but the NT headers are
+  left intact, that counts as wiped. Searching for a stray `PE\0\0` and rebuilding is possible
+  but not done.
 - **Fixed-size tables.** 2048 modules, 1024 tracked regions, 256 cached headers and 4096 ring
   slots. Overflow drops events (logged) or skips tracking (not logged).
 - **The process is the sandbox.** The targets run with full rights inside this process. Use a VM

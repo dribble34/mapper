@@ -17,6 +17,10 @@
 //   dump layer  : 'd' dumps pending findings, 'a' toggles auto-dump, tracked exec memory is
 //                 dumped right before it gets freed/unmapped, wiped headers are restored from
 //                 a cache, image-layout dumps get their section table realigned for IDA.
+//   hdr journal : every PE header found in non-module memory (manual maps, before the wipe) is
+//                 written to dumps\headers\ right away, with ImageBase / SizeOfImage / entry /
+//                 sections / data dirs in index.csv, so wiped dumps can be rebuilt later. A 1 ms
+//                 watcher thread polls tracked exec allocations to win the race against the wipe.
 //
 // MSVC : cl /std:c++17 /O2 /EHsc memwatch.cpp
 // MinGW: x86_64-w64-mingw32-g++ -std=c++17 -O2 memwatch.cpp -o memwatch.exe -lpsapi -static
@@ -87,6 +91,8 @@ constexpr long long   kPrivDeltaWarn    = 16ll << 20;
 constexpr std::size_t kOriginScanBytes  = 0x3000; // how far up the stack to look for the caller
 constexpr std::size_t kMaxStackScan     = 512u << 10;
 constexpr std::size_t kMaxDumpSize      = 1ull << 30;
+constexpr int         kHdrPollMs        = 1;      // header watcher cadence (high-res timer)
+constexpr int         kMaxHdrRevs       = 8;      // header revisions journaled per base
 static bool kVerbose = false;
 static bool kHooks   = true;
 }  // namespace cfg
@@ -209,6 +215,9 @@ static std::set<uintptr_t> g_own;
 static void AddOwn(uintptr_t b) { std::lock_guard<std::mutex> lk(g_ownMx); g_own.insert(b); }
 static void RemoveOwn(uintptr_t b) { std::lock_guard<std::mutex> lk(g_ownMx); g_own.erase(b); }
 static bool IsOwn(uintptr_t b) { std::lock_guard<std::mutex> lk(g_ownMx); return g_own.count(b) != 0; }
+// our own threads: skipped by the thread scan
+static std::set<DWORD> g_internalTids;  // filled before the monitor starts reading it
+static std::mutex g_tidMx;
 static void RegisterOwnStack() {
     MEMORY_BASIC_INFORMATION mbi{};
     volatile int local = 0;
@@ -265,6 +274,7 @@ struct PeInfo {
     std::size_t lfanew = 0, optOff = 0, secOff = 0;
     WORD machine = 0, nsec = 0;
     DWORD sizeOfImage = 0, sizeOfHeaders = 0, entryRva = 0, timeStamp = 0, fileAlign = 0, sectAlign = 0;
+    WORD characteristics = 0, dllChars = 0, subsystem = 0;
     uint64_t imageBase = 0;
     IMAGE_DATA_DIRECTORY dirs[16] = {};
     std::vector<IMAGE_SECTION_HEADER> secs;
@@ -291,6 +301,7 @@ static bool ParsePe(const BYTE* b, std::size_t n, PeInfo& pi, bool strict) {
         pi.is64 = true;
         pi.imageBase = oh.ImageBase; pi.sizeOfImage = oh.SizeOfImage; pi.sizeOfHeaders = oh.SizeOfHeaders;
         pi.entryRva = oh.AddressOfEntryPoint; pi.fileAlign = oh.FileAlignment; pi.sectAlign = oh.SectionAlignment;
+        pi.dllChars = oh.DllCharacteristics; pi.subsystem = oh.Subsystem;
         nDirs = std::min<DWORD>(oh.NumberOfRvaAndSizes, 16);
         std::memcpy(pi.dirs, oh.DataDirectory, nDirs * sizeof(IMAGE_DATA_DIRECTORY));
     } else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
@@ -298,6 +309,7 @@ static bool ParsePe(const BYTE* b, std::size_t n, PeInfo& pi, bool strict) {
         std::memcpy(&oh, b + optOff, std::min<std::size_t>(fh.SizeOfOptionalHeader, sizeof(oh)));
         pi.imageBase = oh.ImageBase; pi.sizeOfImage = oh.SizeOfImage; pi.sizeOfHeaders = oh.SizeOfHeaders;
         pi.entryRva = oh.AddressOfEntryPoint; pi.fileAlign = oh.FileAlignment; pi.sectAlign = oh.SectionAlignment;
+        pi.dllChars = oh.DllCharacteristics; pi.subsystem = oh.Subsystem;
         nDirs = std::min<DWORD>(oh.NumberOfRvaAndSizes, 16);
         std::memcpy(pi.dirs, oh.DataDirectory, nDirs * sizeof(IMAGE_DATA_DIRECTORY));
     } else {
@@ -319,8 +331,27 @@ static bool ParsePe(const BYTE* b, std::size_t n, PeInfo& pi, bool strict) {
     }
     pi.lfanew = (std::size_t)lf; pi.optOff = optOff; pi.secOff = secOff;
     pi.machine = fh.Machine; pi.nsec = fh.NumberOfSections; pi.timeStamp = fh.TimeDateStamp;
+    pi.characteristics = fh.Characteristics;
     pi.ok = true;
     return true;
+}
+
+// Same acceptance as ParsePe(strict=false) but allocation-free: safe inside the hooks, where
+// ParsePe's std::vector would hit the heap from inside an allocator call.
+static bool PeSane(const BYTE* b, std::size_t n) {
+    if (n < 0x40 || b[0] != 'M' || b[1] != 'Z') return false;
+    LONG lf;
+    std::memcpy(&lf, b + 0x3C, 4);
+    if (lf < 0x40 || (std::size_t)lf + 4 + sizeof(IMAGE_FILE_HEADER) + 2 > n) return false;
+    if (std::memcmp(b + lf, "PE\0\0", 4) != 0) return false;
+    IMAGE_FILE_HEADER fh;
+    std::memcpy(&fh, b + lf + 4, sizeof(fh));
+    if (fh.NumberOfSections == 0 || fh.NumberOfSections > 96) return false;
+    const std::size_t optOff = (std::size_t)lf + 4 + sizeof(IMAGE_FILE_HEADER);
+    WORD magic;
+    std::memcpy(&magic, b + optOff, 2);
+    if (magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC && magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
+    return optOff + fh.SizeOfOptionalHeader + (std::size_t)fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) <= n;
 }
 
 static bool ReadHeaderPage(uintptr_t base, BYTE* page /*0x1000*/, PeInfo* pi = nullptr) {
@@ -600,10 +631,25 @@ static void TrackAdd(uintptr_t base, std::size_t size, uint32_t flags) {
     g_track[i].base.store(base, std::memory_order_release);
 }
 
-// header cache: copy of a PE header page taken before anyone gets the chance to wipe it
-struct HdrSlot { std::atomic<uintptr_t> base; BYTE data[0x1000]; };
+// header cache: copy of a PE header page taken before anyone gets the chance to wipe it.
+//
+// slot.base: 0 = empty, kHdrBusy = being filled, B = cached header of the image at B,
+//            B|1 = released (region freed / journal-only revision): no longer returned by
+//            CachedHeader, kept until the header journal has written it to disk.
+// A published slot's data never changes; a newer version of a header goes into a fresh slot.
+// Only the header-watch thread returns slots to 0, so data behind a non-zero base is stable.
+enum : uint8_t {
+    kSrcAlloc, kSrcProtect, kSrcThread, kSrcOrigin, kSrcMapView, kSrcDllNotify, kSrcScan, kSrcEmbedded,
+    kSrcUnlisted, kSrcWatch
+};
+static const char* kSrcNames[] = {"alloc-hook",  "protect-hook", "thread-hook", "origin",         "mapview-hook",
+                                  "dll-notify",  "scan",         "embedded",    "unlisted-image", "watcher"};
+struct HdrSlot { std::atomic<uintptr_t> base; std::atomic<uint64_t> gen; uint8_t src; BYTE data[0x1000]; };
 constexpr std::size_t kMaxHdr = 256;
+constexpr uintptr_t kHdrBusy = 2;
 static HdrSlot g_hdr[kMaxHdr];
+static std::atomic<uint64_t> g_hdrGen{0};
+static std::atomic<bool> g_hdrJournal{false};  // header-watch thread running: released slots get journaled
 
 static const BYTE* CachedHeader(uintptr_t base) {
     for (auto& s : g_hdr)
@@ -613,26 +659,45 @@ static const BYTE* CachedHeader(uintptr_t base) {
 
 // a base can be freed and reused; a stale cached header would read as "wiped" later
 static void UncacheHeader(uintptr_t base) {
+    const uintptr_t to = g_hdrJournal.load(std::memory_order_relaxed) ? (base | 1) : 0;
     for (auto& s : g_hdr) {
         uintptr_t b = base;
-        s.base.compare_exchange_strong(b, 0);
+        s.base.compare_exchange_strong(b, to);
     }
 }
 
-static void CacheHeader(uintptr_t base) {
+// Claims an empty slot and fills it from `page`, or from live memory at `base` if page == nullptr.
+// Alloc-free (hook-safe). Returns the slot index or -1.
+static int StoreHeader(uintptr_t base, const BYTE* page, uint8_t src, bool journalOnly) {
+    for (std::size_t i = 0; i < kMaxHdr; ++i) {
+        HdrSlot& s = g_hdr[i];
+        uintptr_t z = 0;
+        if (!s.base.compare_exchange_strong(z, kHdrBusy)) continue;
+        std::size_t got = sizeof(s.data);
+        if (page) {
+            std::memcpy(s.data, page, sizeof(s.data));
+        } else {
+            std::memset(s.data, 0, sizeof(s.data));
+            ReadMem(base, s.data, sizeof(s.data), &got);  // straight into the slot, no stack copy
+        }
+        if (got >= 0x200 && PeSane(s.data, got)) {
+            s.src = src;
+            s.gen.store(g_hdrGen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            s.base.store(journalOnly ? (base | 1) : base, std::memory_order_release);
+            return (int)i;
+        }
+        std::memset(s.data, 0, sizeof(s.data));
+        s.base.store(0, std::memory_order_release);
+        return -1;
+    }
+    return -1;
+}
+
+static void CacheHeader(uintptr_t base, uint8_t src) {
     if (!base || CachedHeader(base)) return;
     WORD mz = 0;
     if (!Rd(base, mz) || mz != IMAGE_DOS_SIGNATURE) return;
-    for (auto& s : g_hdr) {
-        uintptr_t z = 0;
-        if (!s.base.compare_exchange_strong(z, 1)) continue;  // 1 = busy
-        std::size_t got = 0;
-        ReadMem(base, s.data, sizeof(s.data), &got);   // read straight into the slot, no stack copy
-        PeInfo pi;
-        if (got >= 0x200 && ParsePe(s.data, got, pi, false)) s.base.store(base, std::memory_order_release);
-        else { std::memset(s.data, 0, sizeof(s.data)); s.base.store(0, std::memory_order_release); }
-        return;
-    }
+    StoreHeader(base, nullptr, src, false);
 }
 
 // ============================================================================
@@ -870,22 +935,31 @@ static void InitEvent(EventData& e, Ev t) {
     e.tid = GetCurrentThreadId();
 }
 
+static void TrackFromAddr(uintptr_t addr, uint32_t flags, uint8_t src) {
+    uintptr_t ab = 0;
+    if (!RegionKind(addr, &ab) || !ab) return;
+    TrackAdd(ab, AllocSpan(ab), flags);
+    CacheHeader(ab, src);
+}
+
 static void Attribute(EventData& e) {
     const OriginRes o = FindOrigin();
     e.origin = o.addr;
     e.originKind = o.kind;
+    // Code calling in from unbacked / unlisted memory is usually the mapped image itself (its DllMain,
+    // CRT init, or the mapper's shellcode stub) and the header wipe tends to follow right after:
+    // grab the header now.
+    if (o.kind >= 2) {
+        const int ti = TrackFind(o.addr);
+        const uintptr_t tb = ti >= 0 ? g_track[ti].base.load(std::memory_order_acquire) : 0;
+        if (tb && tb != ~uintptr_t(0)) CacheHeader(tb, kSrcOrigin);
+        else TrackFromAddr(o.addr, kTrExec | (o.kind == 4 ? (uint32_t)kTrImage : 0u), kSrcOrigin);
+    }
 }
 
 static void SetEventPath(EventData& e, const char* p) {
     MultiByteToWideChar(CP_ACP, 0, p, -1, e.path, MAX_PATH);
     e.path[MAX_PATH - 1] = 0;
-}
-
-static void TrackFromAddr(uintptr_t addr, uint32_t flags) {
-    uintptr_t ab = 0;
-    if (!RegionKind(addr, &ab) || !ab) return;
-    TrackAdd(ab, AllocSpan(ab), flags);
-    CacheHeader(ab);
 }
 
 static NtStatus NTAPI Hk_NtAllocateVirtualMemory(HANDLE proc, PVOID* base, ULONG_PTR zb, PSIZE_T size, ULONG type, ULONG prot) {
@@ -900,7 +974,7 @@ static NtStatus NTAPI Hk_NtAllocateVirtualMemory(HANDLE proc, PVOID* base, ULONG
     e.size = size ? *size : 0;
     e.prot = prot;
     e.flags = type;
-    if (self) { e.regionType = RegionKind(e.base); TrackFromAddr(e.base, kTrExec); }
+    if (self) { e.regionType = RegionKind(e.base); TrackFromAddr(e.base, kTrExec, kSrcAlloc); }
     else e.pid = GetProcessId(proc);
     Attribute(e);
     Push(e);
@@ -916,7 +990,12 @@ static NtStatus NTAPI Hk_NtProtectVirtualMemory(HANDLE proc, PVOID* base, PSIZE_
     EventData e;
     if (self) {
         const uintptr_t b = reinterpret_cast<uintptr_t>(*base);
-        const uint8_t rk = RegionKind(b);
+        uintptr_t ab = 0;
+        const uint8_t rk = RegionKind(b, &ab);
+        // Any protection change on tracked non-image memory, including non-exec ones: mappers set
+        // per-section protections once the image is laid out, and the header page is often made
+        // writable right before it gets zeroed. Either way the header is still there now.
+        if (rk != 1 && ab && TrackFind(b) >= 0) CacheHeader(ab, kSrcProtect);
         // image memory: the loader flips .text RW->RX during relocation all the time; only RWX is odd
         if (rk == 1 ? !IsRwx(np) : !(IsExec(np) || IsExec(op))) return st;
         InitEvent(e, rk == 1 ? Ev::ImageRwx : Ev::Protect);
@@ -925,7 +1004,7 @@ static NtStatus NTAPI Hk_NtProtectVirtualMemory(HANDLE proc, PVOID* base, PSIZE_
         e.prot = np;
         e.oldProt = op;
         e.regionType = rk;
-        if (rk != 1 && IsExec(np)) TrackFromAddr(b, kTrExec | (rk == 2 ? (uint32_t)kTrMapped : 0u));
+        if (rk != 1 && IsExec(np)) TrackFromAddr(b, kTrExec | (rk == 2 ? (uint32_t)kTrMapped : 0u), kSrcProtect);
     } else {
         if (!IsExec(np)) return st;
         InitEvent(e, Ev::RemoteProtect);
@@ -998,7 +1077,7 @@ static NtStatus NTAPI Hk_NtMapViewOfSection(HANDLE sec, HANDLE proc, PVOID* base
         if (RegionKind(b) != 2 || !IsExec(prot)) return st;
         InitEvent(e, Ev::MapView);
         TrackAdd(b, view ? *view : AllocSpan(b), kTrExec | kTrMapped);
-        CacheHeader(b);
+        CacheHeader(b, kSrcMapView);
     } else {
         InitEvent(e, Ev::RemoteMap);
         e.pid = GetProcessId(proc);
@@ -1015,6 +1094,14 @@ static NtStatus NTAPI Hk_NtMapViewOfSection(HANDLE sec, HANDLE proc, PVOID* base
 static NtStatus NTAPI Hk_NtCreateThreadEx(PHANDLE th, ACCESS_MASK acc, PVOID oa, HANDLE proc, PVOID start, PVOID arg,
                                           ULONG flags, SIZE_T zb, SIZE_T ss, SIZE_T mss, PVOID al) {
     HookScope hs;
+    // Before the syscall: once the thread exists it can run the image's entry and wipe the header
+    // before we get control back. A start outside any known module is the mapper's stub or the image.
+    uint8_t rk = 0;
+    if (hs.active && IsSelfProcess(proc) && start) {
+        const uintptr_t sa = reinterpret_cast<uintptr_t>(start);
+        rk = RegionKind(sa);
+        if (rk != 1 || ModLookup(sa) < 0) TrackFromAddr(sa, kTrExec | (rk == 1 ? (uint32_t)kTrImage : 0u), kSrcThread);
+    }
     const NtStatus st = o_NtCreateThreadEx(th, acc, oa, proc, start, arg, flags, zb, ss, mss, al);
     if (!hs.active || st < 0) return st;
     const bool self = IsSelfProcess(proc);
@@ -1024,7 +1111,7 @@ static NtStatus NTAPI Hk_NtCreateThreadEx(PHANDLE th, ACCESS_MASK acc, PVOID oa,
     e.extra = reinterpret_cast<uintptr_t>(arg);
     e.flags = flags;
     if (th && *th) e.extra2 = GetThreadId(*th);
-    if (self) e.regionType = RegionKind(e.base);
+    if (self) e.regionType = rk;
     else e.pid = GetProcessId(proc);
     Attribute(e);
     Push(e);
@@ -1139,7 +1226,7 @@ static VOID CALLBACK DllNotify(ULONG reason, const LdrNotifData* d, PVOID) {
     if (reason == 1) {
         const bool sys = IsSystemPath(e.path, len);
         ModInsert(e.base, e.base + e.size, sys);
-        if (!sys) CacheHeader(e.base);
+        if (!sys) CacheHeader(e.base, kSrcDllNotify);
         if (!(TlsWord() & kInternalBit)) Attribute(e);
     } else {
         ModRemove(e.base);
@@ -1330,6 +1417,256 @@ static void QueueDump(const std::string& tag, uintptr_t base, std::size_t size, 
 }
 
 // ============================================================================
+// header journal
+//
+// Every PE header captured from non-module memory is written to dumps\headers\ the moment it's
+// seen: the raw 0x1000 page (hdr_<base>_<SizeOfImage>_r<rev>_<time>.bin) plus a row in index.csv
+// with the actual base, header ImageBase, SizeOfImage, entry, sections and data directories.
+// If the header is wiped later, or the process dies, a dump of the region can still be rebuilt:
+// paste the saved page over offset 0 and set ImageBase to the actual base (relocs are already
+// applied in memory). Unbacked exec allocations reported without any header get an "inferred"
+// row (actual base + VAD span) so there's at least an ImageBase / SizeOfImage to start from.
+//
+// Runs on the header-watch thread (and the monitor for inferred rows), never inside a hook.
+// ============================================================================
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+static std::mutex g_journalMx;
+static char g_hdrDir[MAX_PATH] = ".";
+
+static const char kJournalCols[] =
+    "time,source,note,rev,base,region,alloc_base,vad_span,image_base,size_of_image,rebase_delta,size_of_headers,"
+    "entry_rva,entry_va,machine,characteristics,dll_characteristics,subsystem,timestamp,file_align,section_align,"
+    "export,import,reloc,exception,tls,iat,sections,header_file\n";
+
+static std::string NowStr() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return Fmt("%02d:%02d:%02d.%03d", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+}
+
+static void JournalRow(const std::string& row) {
+    std::lock_guard<std::mutex> lk(g_journalMx);
+    char path[MAX_PATH];
+    std::snprintf(path, sizeof(path), "%s\\index.csv", g_hdrDir);
+    const bool fresh = GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES;
+    FILE* f = std::fopen(path, "ab");
+    if (!f) return;
+    if (fresh) std::fputs(kJournalCols, f);
+    std::fputs(row.c_str(), f);
+    std::fputc('\n', f);
+    std::fclose(f);
+}
+
+struct RegionDesc { const char* kind = "freed"; uintptr_t allocBase = 0; std::size_t span = 0; };
+static RegionDesc DescribeRegion(uintptr_t a) {
+    RegionDesc r;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)) || mbi.State == MEM_FREE) return r;
+    r.kind = mbi.Type == MEM_IMAGE ? "image" : mbi.Type == MEM_MAPPED ? "mapped" : "private";
+    r.allocBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    r.span = AllocSpan(r.allocBase);
+    return r;
+}
+
+// `page` must be our own memory (a header slot): the bytes go straight to WriteFile, never through
+// a heap buffer, or the raw-PE scanner would find our copy and report it.
+static void JournalHeader(uintptr_t base, const BYTE* page, uint8_t src, uint32_t rev, const char* note) {
+    PeInfo pi;
+    if (!ParsePe(page, 0x1000, pi, false)) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char file[MAX_PATH];
+    std::snprintf(file, sizeof(file), "%s\\hdr_%llX_%lX_r%u_%02d%02d%02d_%03d.bin", g_hdrDir, (ull)base, pi.sizeOfImage,
+                  rev, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    bool saved = false;
+    HANDLE f = CreateFileA(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        saved = WriteFile(f, page, 0x1000, &w, nullptr) && w == 0x1000;
+        CloseHandle(f);
+    }
+
+    const RegionDesc rd = DescribeRegion(base);
+    auto dir = [&](int i) { return Fmt("%lX:%lX", pi.dirs[i].VirtualAddress, pi.dirs[i].Size); };
+    std::string secs;
+    for (auto& s : pi.secs) {
+        std::string nm = SecName(s);
+        for (auto& c : nm) if (c == '"' || c == ',' || c == ';' || (unsigned char)c < 0x20) c = '_';
+        secs += Fmt("%s%s@%lX+%lX/raw:%lX+%lX/%08lX", secs.empty() ? "" : ";", nm.c_str(), s.VirtualAddress,
+                    s.Misc.VirtualSize, s.PointerToRawData, s.SizeOfRawData, s.Characteristics);
+    }
+    const char* srcName = src < std::size(kSrcNames) ? kSrcNames[src] : "?";
+    JournalRow(Fmt("%s,%s,%s,%u,%s,%s,%s,0x%llX,%s,0x%lX,%lld,0x%lX,0x%lX,%s,0x%X,0x%X,0x%X,%u,0x%08lX,0x%lX,0x%lX,"
+                   "%s,%s,%s,%s,%s,%s,\"%s\",%s",
+                   NowStr().c_str(), srcName, note, rev, Hex(base).c_str(), rd.kind, Hex(rd.allocBase).c_str(), (ull)rd.span,
+                   Hex((uintptr_t)pi.imageBase).c_str(), pi.sizeOfImage, (long long)(base - (uintptr_t)pi.imageBase),
+                   pi.sizeOfHeaders, pi.entryRva, pi.entryRva ? Hex(base + pi.entryRva).c_str() : "-", pi.machine,
+                   pi.characteristics, pi.dllChars, pi.subsystem, pi.timeStamp, pi.fileAlign, pi.sectAlign,
+                   dir(IMAGE_DIRECTORY_ENTRY_EXPORT).c_str(), dir(IMAGE_DIRECTORY_ENTRY_IMPORT).c_str(),
+                   dir(IMAGE_DIRECTORY_ENTRY_BASERELOC).c_str(), dir(IMAGE_DIRECTORY_ENTRY_EXCEPTION).c_str(),
+                   dir(IMAGE_DIRECTORY_ENTRY_TLS).c_str(), dir(IMAGE_DIRECTORY_ENTRY_IAT).c_str(), secs.c_str(),
+                   saved ? file : "<write failed>"));
+    Log(Fmt("[HDR] %s PE header @ %s rev %u via %s: ImageBase=%s SizeOfImage=0x%lX entry=+0x%lX sections=%u %s -> %s",
+            pi.is64 ? "x64" : "x86", Hex(base).c_str(), rev, srcName, Hex((uintptr_t)pi.imageBase).c_str(),
+            pi.sizeOfImage, pi.entryRva, pi.nsec, rd.kind, saved ? file : "<header file write failed>"));
+}
+
+// No header was ever seen: the actual base and the VAD span are the best ImageBase / SizeOfImage there is.
+static void JournalInferred(uintptr_t base, std::size_t span, int score) {
+    const RegionDesc rd = DescribeRegion(base);
+    const std::string empty(17, ',');  // size_of_headers .. header_file, all empty
+    JournalRow(Fmt("%s,inferred,no header ever seen (score %d),0,%s,%s,%s,0x%llX,%s,0x%llX,0,", NowStr().c_str(), score,
+                   Hex(base).c_str(), rd.kind, Hex(rd.allocBase).c_str(), (ull)span, Hex(base).c_str(), (ull)span) +
+               empty);
+    Log(Fmt("[HDR] no PE header ever seen for %s: journaled inferred ImageBase=%s SizeOfImage=0x%llX (VAD span)",
+            Hex(base).c_str(), Hex(base).c_str(), (ull)span));
+}
+
+// ---- header-watch thread ----------------------------------------------------
+static uint64_t g_hdrJournaled[kMaxHdr];               // gen last journaled per slot (watch thread only)
+static std::unordered_map<uintptr_t, uint32_t> g_hdrRevs;  // journaled revisions per base (watch thread only)
+
+static void JournalPass() {
+    std::vector<std::pair<uint64_t, std::size_t>> pend;
+    for (std::size_t i = 0; i < kMaxHdr; ++i) {
+        uintptr_t v = g_hdr[i].base.load(std::memory_order_acquire);
+        if (!v || v == kHdrBusy) continue;
+        const uint64_t g = g_hdr[i].gen.load(std::memory_order_relaxed);
+        if (g != g_hdrJournaled[i]) { pend.emplace_back(g, i); continue; }
+        if (!(v & 1)) continue;
+        // released and already on disk: free the slot, and forget the base once nothing references it
+        if (!g_hdr[i].base.compare_exchange_strong(v, 0)) continue;
+        const uintptr_t b = v & ~uintptr_t(1);
+        bool any = false;
+        for (auto& s : g_hdr) { const uintptr_t o = s.base.load(std::memory_order_relaxed); any |= o && (o & ~uintptr_t(1)) == b; }
+        if (!any) g_hdrRevs.erase(b);
+    }
+    std::sort(pend.begin(), pend.end());  // oldest capture first, so revisions are numbered in order
+    for (auto& [g, i] : pend) {
+        HdrSlot& s = g_hdr[i];
+        const uintptr_t v = s.base.load(std::memory_order_acquire);
+        if (!v || v == kHdrBusy || s.gen.load(std::memory_order_relaxed) != g) continue;
+        g_hdrJournaled[i] = g;
+        if (s.src == kSrcDllNotify) continue;  // a normal LoadLibrary: the file on disk has this header
+        const uintptr_t b = v & ~uintptr_t(1);
+        const uint32_t rev = ++g_hdrRevs[b];
+        JournalHeader(b, s.data, s.src, rev, rev == 1 ? "first capture" : "header changed");
+    }
+}
+
+struct HdrWatch { bool live = false, capLogged = false; uint32_t stored = 0; uint64_t lastHash = 0; };
+
+// Polls the first page of every tracked exec allocation. Catches headers written and wiped between
+// two hooked calls / scan ticks, and records every distinct version of a header (partial writes,
+// mappers that patch fields) up to kMaxHdrRevs.
+static void PollTracked(BYTE* page, std::unordered_map<uintptr_t, HdrWatch>& watch) {
+    const uint32_t n = std::min<uint32_t>(g_trackUsed.load(std::memory_order_acquire), (uint32_t)kMaxTrack);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uintptr_t b = g_track[i].base.load(std::memory_order_acquire);
+        if (!b || b == ~uintptr_t(0)) continue;
+        std::memset(page, 0, 0x1000);
+        std::size_t got = 0;
+        ReadMem(b, page, 0x1000, &got);
+        HdrWatch& w = watch[b];
+        if (got < 0x200 || !PeSane(page, got)) {
+            // got == 0: region freed without a hook seeing it (direct syscall / --nohooks), not a wipe
+            if (w.live && got && CachedHeader(b))
+                Log(Fmt("[HDR] PE header at %s wiped/overwritten - %u version(s) captured, see dumps\\headers",
+                        Hex(b).c_str(), std::max<uint32_t>(w.stored, 1)));
+            w.live = false;
+            continue;
+        }
+        w.live = true;
+        const uint64_t h = Hash64(page, 0x1000, 0);
+        if (h == w.lastHash) continue;
+        const BYTE* c = CachedHeader(b);
+        if (!c) {
+            if (StoreHeader(b, page, kSrcWatch, false) >= 0) { w.lastHash = h; ++w.stored; }
+            continue;
+        }
+        if (Hash64(c, 0x1000, 0) == h) { w.lastHash = h; continue; }  // a hook already cached exactly this
+        if (w.stored >= (uint32_t)cfg::kMaxHdrRevs) {
+            if (!w.capLogged) Log(Fmt("[HDR] header at %s keeps changing, stopped journaling after %d revisions",
+                                      Hex(b).c_str(), cfg::kMaxHdrRevs));
+            w.capLogged = true;
+            w.lastHash = h;
+            continue;
+        }
+        // The cached copy stays the one used to restore dumps unless it's broken and this one isn't
+        // (we caught a header mid-write). Later edits are journaled but don't replace it: a mapper
+        // zeroing SizeOfImage or the section table shouldn't poison the restore copy.
+        PeInfo oldPi, newPi;
+        const bool better = !ParsePe(c, 0x1000, oldPi, true) && ParsePe(page, 0x1000, newPi, true);
+        const int idx = StoreHeader(b, page, kSrcWatch, !better);
+        if (idx < 0) continue;
+        if (better)
+            for (std::size_t k = 0; k < kMaxHdr; ++k) {
+                if ((int)k == idx) continue;
+                uintptr_t o = b;
+                g_hdr[k].base.compare_exchange_strong(o, b | 1);
+            }
+        w.lastHash = h;
+        ++w.stored;
+    }
+}
+
+// Retires cached headers whose region is gone without us seeing the free (direct syscalls, --nohooks),
+// and drops watch state for regions that are no longer tracked.
+static void SweepHeaders(std::unordered_map<uintptr_t, HdrWatch>& watch) {
+    for (auto& s : g_hdr) {
+        uintptr_t v = s.base.load(std::memory_order_acquire);
+        if (!v || v == kHdrBusy || (v & 1) || s.src == kSrcDllNotify) continue;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(v), &mbi, sizeof(mbi)) && mbi.State != MEM_FREE) continue;
+        s.base.compare_exchange_strong(v, v | 1);
+    }
+    std::set<uintptr_t> tracked;
+    const uint32_t n = std::min<uint32_t>(g_trackUsed.load(std::memory_order_acquire), (uint32_t)kMaxTrack);
+    for (uint32_t i = 0; i < n; ++i) tracked.insert(g_track[i].base.load(std::memory_order_relaxed));
+    for (auto it = watch.begin(); it != watch.end();) it = tracked.count(it->first) ? std::next(it) : watch.erase(it);
+}
+
+static void HeaderWatchLoop() {
+    SetInternal(true);
+    RegisterOwnStack();
+    { std::lock_guard<std::mutex> lk(g_tidMx); g_internalTids.insert(GetCurrentThreadId()); }
+    BYTE* page = static_cast<BYTE*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!page) {
+        g_hdrJournal = false;
+        Log("[!] header watcher: page alloc failed, header journal disabled");
+        return;
+    }
+    AddOwn(reinterpret_cast<uintptr_t>(page));
+    // Default timer resolution is ~15.6 ms; a high-resolution waitable timer (Win10 1803+) gets ~1 ms
+    // without touching the global timer resolution.
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    const bool hiRes = timer != nullptr;
+    if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -10000ll * cfg::kHdrPollMs;
+        SetWaitableTimer(timer, &due, cfg::kHdrPollMs, nullptr, nullptr, FALSE);
+    }
+    Log(Fmt("[i] header watcher: polling tracked exec allocations every %d ms%s, journal -> %s", cfg::kHdrPollMs,
+            hiRes ? "" : " (no high-res timer: effective ~15 ms)", g_hdrDir));
+    std::unordered_map<uintptr_t, HdrWatch> watch;
+    auto lastSweep = std::chrono::steady_clock::now();
+    while (g_running) {
+        if (timer) WaitForSingleObject(timer, 100);
+        else Sleep(cfg::kHdrPollMs);
+        PollTracked(page, watch);
+        JournalPass();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastSweep >= std::chrono::milliseconds(250)) { SweepHeaders(watch); lastSweep = now; }
+    }
+    JournalPass();
+    if (timer) CloseHandle(timer);
+}
+
+// ============================================================================
 // event printing
 // ============================================================================
 static void HandleEvent(const EventData& e) {
@@ -1480,8 +1817,6 @@ static std::string LayoutStr(const AllocInfo& a, std::size_t maxParts = 8) {
 // ============================================================================
 // thread scan: start addresses + return addresses on stacks into "hot" (unbacked) ranges
 // ============================================================================
-static std::set<DWORD> g_internalTids;  // filled before the monitor starts reading it
-static std::mutex g_tidMx;
 
 struct ThreadHits { std::set<DWORD> start, stack; uintptr_t firstRet = 0; };
 
@@ -1630,11 +1965,18 @@ struct CandState {
     uint64_t contentHash = 0, layoutHash = 0;
     std::size_t committed = 0;
     std::string deepNotes;
+    std::set<uintptr_t> embedded;  // embedded PE headers already announced
     bool reported() const { return lastReported >= 0; }
 };
 static std::map<uintptr_t, CandState> g_cands;
 
-struct ContentPass { uint64_t hash = 0; std::size_t ptrHits = 0; bool zeroHeader = false, peAtBase = false; PeInfo pe; };
+struct ContentPass {
+    uint64_t hash = 0;
+    std::size_t ptrHits = 0;
+    bool zeroHeader = false, peAtBase = false;
+    PeInfo pe;
+    std::vector<uintptr_t> embedded;  // valid PE headers on page boundaries past the allocation base
+};
 
 static ContentPass ScanContent(const AllocInfo& a, const std::vector<Range>& modRanges) {
     ContentPass cp;
@@ -1653,6 +1995,14 @@ static ContentPass ScanContent(const AllocInfo& a, const std::vector<Range>& mod
             ReadMem(r.base + off, g_scratch, std::min(kScratch, r.size - off), &got);
             cp.hash = Hash64(g_scratch, got, cp.hash);
             hashed += got;
+            // a mapper can place the image at an offset inside a bigger allocation (shellcode stub
+            // first, image after): look for a header on every page boundary, not just the base
+            for (std::size_t i = 0; i + 0x200 <= got && cp.embedded.size() < 8; i += 0x1000) {
+                const uintptr_t at = r.base + off + i;
+                if (at == a.base || g_scratch[i] != 'M' || g_scratch[i + 1] != 'Z') continue;
+                PeInfo pi;
+                if (ParsePe(g_scratch + i, std::min<std::size_t>(0x1000, got - i), pi, true)) cp.embedded.push_back(at);
+            }
             if (ptrScanned < cfg::kMaxPtrScan) {
                 for (std::size_t i = 0; i + 8 <= got; i += 8) {
                     uintptr_t v;
@@ -1677,7 +2027,7 @@ static void ScoreCandidates(const std::vector<const AllocInfo*>& cands, const st
         TrackAdd(a.base, a.span, kTrExec | (mapped ? (uint32_t)kTrMapped : 0u));
 
         const ContentPass cp = ScanContent(a, modRanges);
-        if (cp.peAtBase) { cs.sawHeader = true; CacheHeader(a.base); }
+        if (cp.peAtBase) { cs.sawHeader = true; CacheHeader(a.base, kSrcScan); }
         const bool cachedHdr = CachedHeader(a.base) != nullptr;
 
         std::vector<std::pair<int, std::string>> sig;
@@ -1691,6 +2041,22 @@ static void ScoreCandidates(const std::vector<const AllocInfo*>& cands, const st
             }
         }
         if (!cp.peAtBase && cp.zeroHeader) sig.push_back({15, "zeroed_first_page"});
+        if (!cp.embedded.empty()) {
+            sig.push_back({40, Fmt("embedded_pe_header(%zu, first +0x%llX)", cp.embedded.size(),
+                                   (ull)(cp.embedded[0] - a.base))});
+            for (uintptr_t at : cp.embedded) {
+                if (!cs.embedded.insert(at).second) continue;
+                CacheHeader(at, kSrcEmbedded);
+                const BYTE* c = CachedHeader(at);
+                PeInfo pi;
+                if (!c || !ParsePe(c, 0x1000, pi, false)) continue;
+                Log(Fmt("[PE HDR] embedded PE header at %s (alloc %s+0x%llX) ImageBase=%s SizeOfImage=0x%lX entry=+0x%lX",
+                        Hex(at).c_str(), Hex(a.base).c_str(), (ull)(at - a.base), Hex((uintptr_t)pi.imageBase).c_str(),
+                        pi.sizeOfImage, pi.entryRva));
+                const std::size_t room = (std::size_t)(a.base + a.span - at);
+                QueueDump("embedded_pe", at, std::min<std::size_t>(pi.sizeOfImage, room), true);
+            }
+        }
         if (cp.ptrHits >= cfg::kHighIatHits) sig.push_back({30, Fmt("module_ptrs=%zu", cp.ptrHits)});
         else if (cp.ptrHits >= cfg::kMinIatHits) sig.push_back({15, Fmt("module_ptrs=%zu", cp.ptrHits)});
         if (a.imageLike) sig.push_back({20, "image_like_layout"});
@@ -1764,6 +2130,8 @@ static void ScoreCandidates(const std::vector<const AllocInfo*>& cands, const st
             Log(Fmt("[SUSPECT EXEC] %s alloc %s span=0x%llX commit=0x%llX exec=0x%llX score=%d :: %s",
                     mapped ? "mapped" : "private", Hex(a.base).c_str(), (ull)a.span, (ull)a.committed, (ull)a.execBytes,
                     score, why.c_str()));
+            if (!cs.reported() && !cp.peAtBase && !cachedHdr && cp.embedded.empty())
+                JournalInferred(a.base, a.span, score);
             cs.lastReported = score;
             const bool imgLayout = cp.peAtBase || cachedHdr;
             QueueDump(cp.peAtBase ? "mapped_pe" : (cachedHdr ? "wiped_pe" : "suspect_exec"), a.base, a.span, imgLayout, escalate);
@@ -1822,7 +2190,7 @@ static void CheckImages(const std::map<uintptr_t, AllocInfo>& allocs, const std:
                         mapped.empty() ? "<none>" : Narrow(mapped).c_str(), ThreadNote(hot, th, b).c_str()));
                 st.repUnlisted = true;
                 TrackAdd(b, a.span, kTrExec | kTrImage);
-                CacheHeader(b);
+                CacheHeader(b, kSrcUnlisted);
                 QueueDump("unlisted_image", b, a.span, true);
             }
             continue;
@@ -2302,6 +2670,8 @@ int main(int argc, char** argv) {
     g_logFile.open("memwatch.log", std::ios::out | std::ios::trunc);
     CreateDirectoryA("dumps", nullptr);
     GetFullPathNameA("dumps", MAX_PATH, g_dumpDir, nullptr);
+    CreateDirectoryA("dumps\\headers", nullptr);
+    GetFullPathNameA("dumps\\headers", MAX_PATH, g_hdrDir, nullptr);
 
     g_ntdll = GetModuleHandleW(L"ntdll.dll");
     g_exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -2377,6 +2747,8 @@ int main(int argc, char** argv) {
     if (p_LdrRegisterDllNotification && p_LdrRegisterDllNotification(0, &DllNotify, nullptr, &g_notifCookie) < 0)
         Log("[!] LdrRegisterDllNotification failed");
 
+    g_hdrJournal = true;  // before anything can release a cached header
+    std::thread hdrWatch(HeaderWatchLoop);
     std::thread monitor(MonitorLoop);
     std::thread keys(KeyLoop);  // started before the loads: a DllMain that never returns can't lock you out
     std::this_thread::sleep_for(std::chrono::milliseconds(100));  // baseline tick before loads
@@ -2404,6 +2776,7 @@ int main(int argc, char** argv) {
 
     keys.join();
     monitor.join();
+    hdrWatch.join();
 
     if (g_notifCookie && p_LdrUnregisterDllNotification) p_LdrUnregisterDllNotification(g_notifCookie);
     g_hooksLive = false;
